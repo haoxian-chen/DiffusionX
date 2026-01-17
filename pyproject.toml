@@ -1,0 +1,70 @@
+[build-system]
+requires = ["setuptools>=61.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "diffusionx"
+version = "0.1.0"
+description = "Unified RLHF package for diffusion models incorporating 25+ algorithms"
+readme = "README.md"
+requires-python = ">=3.8"
+license = {text = "MIT"}
+authors = [
+    {name = "DiffusionX Team", email = "diffusionx@example.com"}
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.8",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+dependencies = [
+    "torch>=2.0.0",
+    "diffusers>=0.25.0",
+    "transformers>=4.30.0",
+    "accelerate>=0.20.0",
+    "numpy>=1.21.0",
+    "opencv-python>=4.5.0",
+    "omegaconf>=2.3.0",
+    "Pillow>=9.0.0",
+    "tqdm>=4.60.0",
+    "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.0.0",
+    "black>=22.0.0",
+    "flake8>=4.0.0",
+    "mypy>=1.0.0",
+    "pre-commit>=3.0.0",
+]
+logging = [
+    "wandb>=0.15.0",
+    "tensorboard>=2.11.0",
+]
+async = [
+    "ray>=2.0.0",
+]
+
+[project.scripts]
+diffusionx-train = "scripts.train:main"
+
+[tool.setuptools.packages.find]
+include = ["diffusionx*", "algorithms*", "core*", "data*", "configs*", "scripts*", "eval*"]
+
+[tool.black]
+line-length = 100
+target-version = ["py38", "py39", "py310", "py311"]
+
+[tool.mypy]
+python_version = "3.8"
+warn_return_any = true
+warn_unused_configs = true
+disallow_untyped_defs = true

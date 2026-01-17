@@ -1,0 +1,191 @@
+Stage v2 Implementation Plan
+
+Purpose
+- Move from scaffold/pre‑MVP to a minimally correct, testable, single‑node training system that is faithful to diffusion math, has basic evaluation, and a working orchestrator. Address the most critical correctness gaps first (policy/sampler likelihood, KL semantics), then add evaluation, distributed wiring, and 2–3 additional algorithms.
+
+Outcomes (v2 exit criteria)
+- Correct per‑step diffusion likelihood (μ_θ and posterior variance σ̃_t^2) used in policy/sampler log‑prob; KL utilities consistent and tested.
+- DDPO/D3PO can run 10–50 steps with tiny images, saving checkpoints and logging metrics/images.
+- Basic evaluation pipeline exists (CLIP/Aesthetic proxies) integrated via callbacks.
+- Simple multi‑process orchestrator script (sync first, async later) with clean shutdown.
+- At least one more algorithm (SDPO or AlignProp) implemented to 80% parity (config/trainer/tests).
+
+High‑Level Tracks
+1) Mathematical correctness (policy/sampler/log‑prob & KL) [Critical]
+2) Evaluation and metrics integration [Important]
+3) Orchestration and distributed basics [Important]
+4) Algorithm coverage expansion [Valuable]
+5) Reward models (optional deps) [Valuable]
+6) Tests, examples, and docs hardening [Supporting]
+
+Sequencing Overview
+- T0: Fix math (Track 1) → unblock accurate KL/loss.
+- T1: Add evaluation + integrate in callbacks (Track 2) → observability.
+- T2: Add orchestrator (Track 3) → architecture exercise.
+- T3: Add 1–2 algorithms (Track 4) → coverage/architecture validation.
+- T4: Add real reward wrappers (Track 5) → practical scoring with optional installs.
+- Continuous: Tests/docs (Track 6).
+
+Track 1 — Mathematical Correctness
+Goal: Replace noise‑residual proxies with scheduler‑consistent DDPM/DDIM likelihoods and unify KL semantics.
+
+1.1 Policy per‑step likelihood
+- Files: core/policy.py
+- Tasks:
+  - Implement μ_θ and posterior σ̃_t^2 per DDPM:
+    - Given ε_θ(x_t,t), compute x̂_0 = (x_t − √(1−ᾱ_t) ε_θ) / √(ᾱ_t).
+    - Compute μ_θ(x_t,t) = 1/√α_t [ x_t − (β_t / √(1−ᾱ_t)) ε_θ ].
+    - Use σ̃_t^2 = posterior_variance[t] from scheduler (diffusers exposes this per scheduler).
+  - In log_prob(): switch to log N(x_{t−1}; μ_θ, σ̃_t^2 I) aggregated over spatial dims and timesteps; return per‑sample (B) by default, scalar with reduction on demand.
+  - Accept both traces dict (from generate) and tensor inputs; ensure shapes consistent (T×B → B; with per_step=True → T×B).
+- Acceptance:
+  - Unit tests verify shape semantics and monotonicity on synthetic data.
+  - No reliance on ad‑hoc β_t ≈ variance shortcuts.
+
+1.2 Sampler step log‑prob
+- Files: core/sampler.py
+- Tasks:
+  - Fix timestep comparisons (cast to int/item()).
+  - Compute log‑prob using μ_θ and σ̃_t^2 for x_{t−1} consistent with 1.1 (if scheduler exposes posterior variance; otherwise compute from α, β, ᾱ).
+  - Ensure returned tensor shape is (B,).
+- Acceptance:
+  - New tests validate shapes and basic numerical behavior.
+
+1.3 KL utilities semantics
+- Files: core/kl.py
+- Tasks:
+  - compute_kl_divergence():
+    - 1D vectors → categorical KL scalar: Σ p(log p − log q) with p = softmax(log p) if inputs are logs.
+    - Trajectory/sample logs (T×B) → per‑sample vector (B) when per_step=False; (T×B) when per_step=True; allow reduction to scalar via return_mean=True.
+  - compute_reverse_kl_divergence(): support per‑sample shapes analogous to forward KL; document behavior.
+  - compute_js_divergence(): ensure normalization and shapes; add tests.
+  - compute_trajectory_kl(): provide exact diagonal Gaussian KL path using posterior variances when available; keep L2 proxy as fallback with an explicit flag.
+- Acceptance:
+  - KL tests pass for scalar, per‑sample, and per‑step cases; JS bounded ∈ [0, ln 2].
+
+1.4 Reference KL correctness
+- Files: core/reference.py
+- Tasks:
+  - Replace manual difference with core.kl.compute_kl_divergence() on traces['log_probs'] (per_step toggle) for consistency.
+  - If reference_traces is None, either (a) generate with reference policy (expensive but correct) or (b) detach policy logs and document approximation mode via a parameter.
+- Acceptance:
+  - New tests confirm correct delegation and expected shapes.
+
+Track 2 — Evaluation & Metrics
+Goal: Provide basic evaluation metrics and integrate via callbacks.
+
+2.1 Metrics module
+- Files: eval/metrics.py (new)
+- Tasks:
+  - Implement CPU‑friendly proxies:
+    - aesthetic_proxy(images): reuse SimpleStatisticalReward (0–10).
+    - clip_proxy(images, prompts): use statistical proxy in 0–100.
+  - Define a MetricsRunner: sample with fixed prompts, compute metrics, return dict.
+- Acceptance:
+  - Unit tests with random arrays validate return types/ranges.
+
+2.2 Evaluation callback
+- Files: core/callbacks.py
+- Tasks:
+  - Add EvaluationCallback: every eval_every, call MetricsRunner with a fixed prompt set; log to console/W&B/TensorBoard if enabled; attach to CallbackList in scripts/train.py.
+- Acceptance:
+  - Running scripts/train.py produces periodic eval logs without failing in no‑GPU environments (uses CPU proxies by default).
+
+Track 3 — Orchestration & Distributed Basics
+Goal: Wire a simple multi‑process runner enabling actor→queue→learner flow.
+
+3.1 Orchestrator (sync baseline)
+- Files: scripts/launch_async.py (new)
+- Tasks:
+  - Implement a single‑node “pseudo‑async” launcher:
+    - Processes: Actor (sampling), Learner (updates), optional Rewarder (if heavy reward).
+    - Use multiprocessing queues; Actor sends (prompts, traces, images), Rewarder scores and forwards, Learner consumes and updates.
+    - Implement clean shutdown (sentinel messages) and periodic weight broadcast (Learner → Actor) using torch.save/load state_dict in shared temp dir or torch.distributed if available.
+- Acceptance:
+  - Manual run produces samples, rewards, and updates; shuts down cleanly.
+
+3.2 Distributed engine exercise
+- Files: core/engine.py
+- Tasks:
+  - Validate DDP/FSDP code paths for single‑node multi‑GPU (guarded by availability, no hard dependency on accelerate).
+  - Document environment variables (WORLD_SIZE/RANK) usage.
+- Acceptance:
+  - Dry‑run or mocked tests confirm no crashes on import/configuration.
+
+Track 4 — Algorithm Coverage Expansion
+Goal: Add 1–2 additional algorithms to validate extensibility.
+
+4.1 SDPO (Stepwise DPO) or AlignProp
+- Files: algorithms/sdpo/{config.py, trainer.py} or algorithms/alignprop/{config.py, trainer.py}
+- Tasks:
+  - Config dataclass mirroring plan: beta/label smoothing/num_inference_steps.
+  - Trainer implementing loss per method:
+    - SDPO: stepwise reward differences across timesteps; accumulate over trajectory.
+    - AlignProp: truncated backprop through denoising steps; LoRA‑only updates; gradient checkpointing flag (optional).
+  - Add YAML config under configs/.
+  - Register in registry and ensure scripts/train.py lists it.
+- Acceptance:
+  - Minimal smoke test (few steps, tiny images) runs without exceptions.
+
+Track 5 — Reward Models (Optional Deps)
+Goal: Provide real model wrappers as optional installs.
+
+5.1 OpenCLIP & Aesthetic wrappers
+- Files: core/reward.py
+- Tasks:
+  - Add optional wrappers using open‑clip‑torch and LAION aesthetic predictor;
+  - Batched preprocessing (PIL/torchvision) with device selection and CPU fallback;
+  - Caching model weights; deterministic inference; clear warnings when falling back to proxies.
+- Acceptance:
+  - If installed, wrappers produce stable, bounded scores; otherwise proxies are used with warnings.
+
+Track 6 — Tests, Examples, Docs
+Goal: Make v2 verifiable and approachable.
+
+6.1 Tests
+- Files: tests/* (add new)
+- Tasks:
+  - Add tests for:
+    - policy/log_prob shapes and numerical sanity (monotonicity on simple synthetic sequences);
+    - sampler step log‑prob shapes;
+    - KL functions: categorical, per‑step, reverse, JS;
+    - evaluation metrics ranges;
+    - orchestrator basic queue flow (mocked sampling/rewarding);
+    - new algorithm trainer forward pass (one batch, no crash).
+
+6.2 Examples
+- Files: scripts/
+- Tasks:
+  - Add example: train_ddpo_tiny.sh with tiny resolution (e.g., 64×64), batch size 1–2, 10 steps, CPU mode.
+  - Add example: launch_async_ddpo_tiny.sh running the orchestrator.
+
+6.3 Docs (README sections or separate docs/ in later stage)
+- Document:
+  - Dependency tiers (core vs ML vs optional rewards), how to install extras.
+  - How to run single‑process training and orchestrator.
+  - How to add a new algorithm (config/trainer/registry pattern).
+
+Refactors & Cleanups (as needed)
+- Align __init__.py lazy export map to only include existing symbols (remove StreamingPromptDataset, etc., or implement it if trivial).
+- Registry: ensure _ensure_components_loaded() does not reference absent classes; add guard for HumanPairwiseJudge (now implemented).
+- scripts/train.py: ensure EvaluationCallback is wired and configs expose evaluation prompt set and periodicity.
+
+Risks & Mitigations
+- Diffusion math correctness across different schedulers: start with DDIM/DDPM/Euler; add unit tests comparing μ_θ formulation across schedulers.
+- Optional reward model weights: gate via extras; provide proxies so CI doesn’t depend on network.
+- Orchestrator complexity: start sync, add true async and distributed in a later stage.
+
+Timeline (suggested)
+- Week 1: Track 1 (math correctness) + base tests.
+- Week 2: Track 2 (evaluation) + integrate; Track 3.1 (orchestrator sync).
+- Week 3: Track 4 (one additional algorithm) + Track 5.1 (reward wrappers, optional); tighten tests.
+- Week 4: Cleanups, docs, examples; stretch: second algorithm and partial async.
+
+Acceptance Checklist (v2)
+- [ ] policy.log_prob and sampler step log‑prob use μ_θ/σ̃_t^2; tests pass.
+- [ ] compute_kl_divergence and friends have consistent shapes and pass tests.
+- [ ] Evaluation callback produces metrics periodically; checkpoints save and load.
+- [ ] Orchestrator script runs and shuts down cleanly (single node).
+- [ ] One additional algorithm trainer is present and runs a smoke test.
+- [ ] Reward wrappers select real models if installed; proxies otherwise.
+

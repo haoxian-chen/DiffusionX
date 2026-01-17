@@ -1,0 +1,52 @@
+exp_name: comat_run
+seed: 42
+device: cuda
+
+# Training loop
+total_steps: 10000
+batch_size: 1
+lr: 1.0e-4
+gradient_accumulation_steps: 1
+max_grad_norm: 1.0
+save_every: 1000
+eval_every: 1000
+checkpoint_dir: ./checkpoints
+log_dir: ./logs
+
+# Sampler / generation
+num_inference_steps: 50
+guidance_scale: 7.5
+height: 512
+width: 512
+scheduler_type: ddim
+
+# Model
+model_id: runwayml/stable-diffusion-v1-5
+enable_lora: true
+lora_rank: 4
+lora_alpha: 1.0
+
+# CoMat methodology
+# Backprop through K uniformly spaced timesteps per iteration (original CoMat style).
+k_steps: 8
+
+# If you want contiguous truncated backprop instead, set k_steps: 0 and use grad_last_n.
+grad_last_n: 0
+
+# Concept reward fields kept for compatibility (not used in CoMatTrainer)
+concept_reward: blip
+augment_crop: true
+crop_ratio_min: 0.9
+crop_ratio_max: 1.0
+weight_power: 1.0
+weight_min: 0.0
+weight_max: 1.0
+
+# Eval runner (proxy metrics)
+eval_inference_steps: 20
+eval_height: 256
+eval_width: 256
+eval_prompts:
+  - A cozy cabin in the snow
+  - A futuristic city at night
+  - A portrait of a smiling person

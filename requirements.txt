@@ -1,0 +1,31 @@
+# DiffusionX Requirements
+#
+# This file lists ALL dependencies for full functionality.
+# For minimal installation, see requirements-core.txt
+# For ML framework dependencies only, see requirements-ml.txt
+# For optional features, see requirements-optional.txt
+
+# Core dependencies (minimal)
+numpy>=1.21.0
+
+# ML Framework dependencies (required for training)
+torch>=2.0.0
+torchvision>=0.15.0
+diffusers>=0.21.0
+transformers>=4.30.0
+accelerate>=0.21.0
+safetensors>=0.3.1
+peft>=0.4.0
+
+# Optional dependencies (enhanced functionality)
+Pillow>=9.0.0
+tqdm>=4.65.0
+
+# Note: scipy is now OPTIONAL - only needed for certain statistical reward models
+# If you need scipy functionality, install with: pip install scipy>=1.10.0
+
+# For full installation with all optional dependencies:
+# pip install -r requirements.txt -r requirements-optional.txt
+
+# For development:
+# pip install -r requirements-dev.txt

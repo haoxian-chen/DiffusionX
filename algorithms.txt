@@ -1,0 +1,12 @@
+ - Pairwise/DPO variants (ReFL, RAFT, PRDP, DSPO, NPO, InPO, CaPO, CoMat, DFusion, SmPO)
+      - Algorithm-specific loss/logit shaping and labels (e.g., NPO: negative preferences; ReFL: reference-free; SDPO: stepwise already covered; SmPO: smoothed labels)
+      - Data path differences: e.g., RAFT top-k ranking + supervised finetune on best; CoMat concept embedding matching; CaPO multi-reward calibration; DFusion mask-guided consistency
+      - Config additions: k/m for RAFT, label smoothing/temperature per method, concept extractor / multi-reward configs
+      - Tests: verify loss shapes, preference handling, and metrics
+  - Differentiable reward methods (DRaFT, AlignProp, Sharpening, DRS)
+      - Truncated backprop settings (truncate_steps), gradient checkpointing flags, LoRA-only updates, memory controls
+      - Reward gradient hooks across timesteps (dense supervision) and variance reduction
+      - Tests on tiny runs to verify gradients flow and loss decreases with a sane reward
+  - Inversion/negative preference (InPO/NPO)
+      - InPO: DDIM inversion path and use inverted latents in loss
+      - NPO: explicit negative label/objective to downweight undesirable outputs

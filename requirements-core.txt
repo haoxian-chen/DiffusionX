@@ -1,0 +1,6 @@
+# Core dependencies - minimal requirements for basic functionality
+# These are the ONLY truly required dependencies for the package to import
+
+# None! The package can now be imported without any dependencies
+# However, numpy is highly recommended for basic functionality:
+numpy>=1.21.0

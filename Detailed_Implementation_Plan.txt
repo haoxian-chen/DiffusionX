@@ -1,0 +1,161 @@
+1. Environment and scaffolding
+	•	Set up the repository
+	•	Initialize a Git repository with a MIT or Apache2.0 license.
+	•	Create the root folder structure outlined in the roadmap: algorithms/, core/, data/, configs/, scripts/, tests/, registry.py, etc. Include a README.md summarizing the project goals and installation instructions.
+	•	Define Python package metadata
+	•	Add a setup.py/pyproject.toml and specify dependencies: torch, diffusers, accelerate (optional), transformers, wandb or tensorboard, omegaconf (for YAML), numpy, opencvpython, pythondataclass, etc.
+	•	Configure extras (e.g., [async] for ray/torchex distributed support, [dev] for precommit hooks and linting).
+	•	Create a base configuration system
+	•	Use dataclasses to define BaseConfig with generic hyperparameters (total steps, batch size, learning rate, KL coefficient, seed, checkpoint/eval intervals).
+	•	Implement YAML loading using omegaconf or similar to convert YAML files under configs/ into dataclass instances.
+	•	Define commandline parsing in scripts/train.py to select algorithm and load appropriate config.
+
+2. Core engine development
+	•	Policy and sampler module
+	•	Implement Policy class in core/policy.py: wrap a diffusers pipeline and allow LoRA adapters. Provide methods: generate(prompts, num_steps, guidance, requires_grad=False) to return images and optionally intermediate traces.
+	•	Implement Sampler class in core/sampler.py: unify Euler, DDIM, PNDM, etc. The sampler should return denoising traces (latents and logprobs) if requested.
+	•	Reward models and judges
+	•	Define base interfaces in core/reward.py: RewardModel for scalar scores and PairwiseJudge for pairwise preferences.
+	•	Implement wrappers for common reward models (Aesthetic score, CLIPScore, HPSv2, PickScore, ImageReward). Each wrapper should load the model (with optional caching) and return scores given images and prompts.
+	•	Implement pairwise judges for humanlabelled datasets and AI judges such as PairRM or LLaVACritic.
+	•	Reference policy
+	•	Create core/reference.py to wrap a frozen copy of the diffusion model. Provide methods to compute KL divergence between the current policy and the reference distribution at the denoising trajectory level.
+	•	Rollout buffer and asynchronous support
+	•	Implement core/rollout.py for storing sampled prompts, images, trajectories, rewards, etc.
+	•	For asynchronous training, add a Queue/Buffer class to hold trajectories and a consumer/producer interface for multiprocess communication.
+	•	KL divergence utilities
+	•	Implement functions in core/kl.py to compute KL penalties, including perstep KL, perpath KL, and scheduling of KL coefficients (e.g. decayed, constant, or adaptive).
+	•	Distributed engine
+	•	In core/engine.py, abstract away distributed execution:
+	•	Provide a context manager that initializes DDP/Accelerate/DeepSpeed if the user opts for distributed training.
+	•	Expose utilities to broadcast the latest policy weights from learner to actors, inspired by OpenRLHF’s process roles.
+	•	Ensure fallback to singleGPU mode if no distributed backend is chosen.
+	•	Callbacks system
+	•	Create core/callbacks.py containing callback base class and builtin callbacks: logging images to disk, logging metrics to W&B/TensorBoard, saving checkpoints, computing evaluation metrics on a heldout set, and early stopping.
+	•	Allow users to pass additional callbacks through configs.
+
+3. Base trainer infrastructure
+	•	BaseTrainer class
+	•	Place in algorithms/base.py. Accept config, policy, reference_policy, prompt_fn, reward_fn (or judge), and callbacks.
+	•	Implement train(), iterating train_step() for total_steps with periodic saving and evaluation.
+	•	Provide a sync_distributed() helper that uses engine functions to broadcast weights and gather gradients in multiGPU mode.
+	•	Trainer registry
+	•	Create registry.py to register each algorithm by name. Use decorators so that adding a new trainer is as simple as @register_algo("ddpo") class DDPOTrainer(BaseTrainer): .... This replicates TRL’s plugin system.
+	•	Prompt and reward functions
+	•	Provide builtin implementations for prompt generation (random sampling, dataset iterators) in data/prompts.py.
+	•	Provide reward functions for scalar and pairwise tasks under data/preferences.py and core/reward.py. Permit users to override via config or pass a custom function.
+
+4. Implement individual algorithms
+The core design is to create a dedicated directory inside algorithms/ for each method. Each directory contains a config.py (dataclass) and trainer.py that extends BaseTrainer.
+4.1 Policygradient / RL methods
+	•	DDPO
+	•	In algorithms/ddpo/config.py, define DDPOConfig with extra fields: kl_target, clip_range, guidance_scale, num_steps, etc.
+	•	In algorithms/ddpo/trainer.py, implement train_step() to sample images via policy.generate(), compute rewards via reward_fn, subtract a baseline (ema of rewards), compute logprob of denoising trajectories via policy.log_prob(), and update the policy with gradient descent plus KL penalty.
+	•	Use a running baseline or advantage estimator.
+	•	DPOK
+	•	Similar to DDPO but take two samples per prompt, evaluate pairwise preferences with judge.compare(), and compute KLregularized DPO loss. Ensure temperature hyperparameter.
+	•	HERO
+	•	Under algorithms/hero/, implement a representation learner network trained on human preference pairs (contrastive loss). Provide a scheduler to alternate between representation learning and RL training with a learned reward function.
+	•	Implement an exploration sampler (e.g., Topk similarity with bestfound images) that gradually mixes exploration and exploitation.
+	•	SEIKO
+	•	Under algorithms/seiko/, implement variants (Greedy, UCB, Bootstrap, Thompson Sampling). Each variant uses an exploration bandit to select prompts. Maintain running estimates of mean and variance of rewards per prompt.
+	•	After each batch of feedback, update the bandit’s estimates and run a few gradient updates (DDPOstyle) on the policy.
+	•	Largescale RL
+	•	In algorithms/largescale/, implement a trainer that normalizes rewards per batch, uses importance sampling to reuse trajectories across tasks, and clips updates to avoid explosion.
+	•	Add config options to define multiple reward models for multitask training (aesthetics, caption matching, fairness). Provide weightings for each task.
+	•	TDPOR (Confronting Reward OverOptimization)
+	•	Under algorithms/overoptimization/, implement a critic network to evaluate temporal reward; during training, compute activations of critic neurons at each denoising step and reset highactivity neurons.
+	•	Integrate into DDPO by adding a penalty term to the loss or modulating gradients.
+4.2 Pairwise DPOstyle methods
+	•	DiffusionDPO
+	•	Already available as a core baseline; implement under algorithms/dpo/. Write DPOConfig (with temperature, KL coefficient) and DPOTrainer to sample two trajectories per prompt, compute the logprob difference, and apply preference labels.
+	•	D3PO
+	•	In algorithms/d3po/, remove explicit reward model. Use judge.compare() for pairwise preferences. Implement the DPO loss without scaling by a reference model (unless optionally included).
+	•	DSPO (Direct Score Preference Optimization)
+	•	Under algorithms/dspo/, compute the difference of predicted scores (score function of diffusion) rather than logprob difference. Use a scorenetwork branch (score predictor) to align with humanpreferred score distributions and implement gradient updates accordingly.
+	•	PRDP (Proximal Reward Difference Prediction)
+	•	In algorithms/prdp/, implement two networks: a reward difference estimator and a policy network. Use an MSE loss between predicted and actual reward differences and add an L2 penalty on parameter updates (proximal term). This requires storing previous network parameters.
+	•	CaPO (Calibrated MultiPreference Optimization)
+	•	In algorithms/capo/, implement a calibration function that precomputes winrates of each reward model on baseline samples. Construct Pareto frontiers and select pairs from multireward data; apply regression to match difference between calibrated reward predictions. Provide an option to load multiple reward models.
+	•	DFusion
+	•	Under algorithms/dfusion/, implement a dataaugmentation module to produce visually consistent but rewarddiffering pairs via maskguided selfattention fusion. Provide a function augment_pairs() in data/augmentation.py that the DPO trainer can call to expand the training set.
+	•	SmPO
+	•	In algorithms/smpo/, compute smoothed preference labels by averaging reward outputs and inverting the diffusion process to align trajectories. Modify the DPO loss to accept continuous preference probabilities.
+4.3 Ranking and rewardweighting methods
+	•	ReFL
+	•	Under algorithms/refl/, implement a trainer that samples one image per prompt, computes the reconstruction loss (standard MSE between predicted noise and true noise), multiplies it by a normalized reward (e.g. normalized ImageReward or HPSv2 score), and backpropagates.
+	•	RAFT
+	•	In algorithms/raft/, implement generation of k candidates per prompt, ranking them using the reward model, selecting top m, and computing a simple supervised loss on those winners. Provide config parameters num_candidates and top_k.
+4.4 Differentiable reward backpropagation methods
+	•	DRaFT
+	•	In algorithms/draft/, implement truncated backpropagation through the sampler: generate images with requires_grad=True for k steps, compute differentiable reward (e.g., CLIPScore) and call .backward() on the negative reward. Provide config options for k and optional variance reduction.
+	•	AlignProp
+	•	Under algorithms/alignprop/, copy the AlignProp design: truncated backprop through a few steps, update only LoRA modules, and employ gradient checkpointing to manage memory. Provide config k_steps, gradient_checkpoint, and noise_offset to avoid memory blowup.
+	•	DiffusionSharpening
+	•	In algorithms/sharpening/, optimize the entire denoising trajectory to move toward highreward regions: accumulate reward differences at each step, backpropagate, and update the policy so that the entire latent trajectory is biased toward highreward basins.
+	•	DRTune / Deep Reward Supervisions
+	•	Under algorithms/drs/, implement multiple reward heads at different denoising steps. At early steps, use lowlevel rewards (e.g., aesthetics or composition); at late steps, use highlevel rewards (e.g., caption alignment). Sum the losses, optionally stopping gradient flows for some steps (e.g., freeze early denoising layers).
+
+5. Integrate novel/hybrid methods
+	•	SDPO (Stepwise Diffusion Policy Optimization)
+	•	In algorithms/sdpo/, add a network that predicts a dense reward difference for each denoising step. Use these to compute stepwise advantages and apply policy gradients on each step. Accumulate across steps with a discount factor.
+	•	HERO (already described).
+	•	CoMat
+	•	Under algorithms/comat/, implement concept matching: extract concept embeddings from both generated images and their prompts using an image captioning model or CLIP text tower. Add a loss that maximizes cosine similarity between matched concepts. Combine with RL loss.
+	•	NPO / InPO
+	•	In algorithms/npo/, implement an option to swap pair labels for unconditional images, enabling negative preference training.
+	•	In algorithms/inpo/, implement DDIM inversion to convert latent variables into a singlestep generator; assign implicit rewards to latents and update only those correlated with preferences. Provide config fields for inversion steps and latent correlation thresholds.
+	•	Future methods (DSPO variants, DFusion variations, SmPO, DRTune)
+	•	Provide template trainers in separate directories, each subclassing from an appropriate base (DDPO, DPO, or DRaFT). Document clearly where researchspecific logic goes (score matching, smoothing, deep supervision).
+
+6. Data and prompt management
+	•	Prompt datasets
+	•	Store text prompts in .jsonl or .txt files in data/prompts/. Implement PromptDataset that yields random or sequential prompts, with optional grouping by category (e.g., aesthetics, alignment, fairness).
+	•	Preference datasets
+	•	Add data/preferences.py to load pairwise preference datasets like PickaPic, HPSv2, FuservsReFL, or your own humancollected comparisons. Provide iterators that yield pairs and labels for DPO‐style trainers.
+	•	Data augmentation
+	•	In data/augmentation.py, implement DFusion and other augmentations (e.g. cropping, color jitter) to generate new pairs. Provide a flag in configs to enable/disable augmentation.
+
+7. Asynchronous pipeline (optional)
+	•	Script for async training
+	•	Write scripts/launch_async.py that reads a config and spawns multiple processes: a set of actors (call policy.generate() on different prompts), rewarders (evaluate images using reward models or judges), and a learner.
+	•	Use Python multiprocessing.Queue or a distributed message bus (e.g., ray) to shuttle data. The learner updates the policy at fixed intervals and sends updated weights back to actors.
+	•	Provide a CLI flag --async to choose between synchronous singleprocess mode and multiprocess asynchronous mode.
+	•	Warmstart and periodic sync
+	•	Implement periodic parameter broadcasting from the learner to actors and rewarders. This replicates OpenRLHF’s pattern of sending the latest model to all workers.
+
+8. Evaluation, logging, and testing
+	•	Metrics module
+	•	In eval/metrics.py, implement functions for computing CLIP score, Aesthetic score, PickScore, HPSv2, and FID/IS. Provide both PyTorch and CPU implementations to choose between efficiency and memory constraints.
+	•	Evaluators
+	•	Write eval/evaluators.py to sample from the current policy on a fixed set of prompts and compute metrics. Provide a callback to run evaluation periodically (as configured via eval_every).
+	•	Unit tests
+	•	Create a tests/ directory with PyTest-based unit tests: for config loading, policy sampler outputs, reward model wrappers, and simple one-step trainer loops (to verify gradient flows and shape correctness).
+	•	Integration tests
+	•	Write tests that run a small number of steps of each trainer with dummy prompt and reward functions to ensure each algorithm’s logic executes and losses are finite.
+	•	Continuous integration
+	•	Set up GitHub Actions (or similar) to run tests on each push and on multiple CUDA versions. Use caching for model weights to speed up tests.
+
+9. Documentation and examples
+	•	Docstrings and type hints
+	•	Write thorough docstrings for each class and method. Provide type hints to improve readability and enable static analysis.
+	•	User guide and API reference
+	•	In the docs/ folder (or README), explain the architecture, how to run experiments, and how to add a new algorithm. Include diagrams summarizing the core engine, the asynchronous pipeline, and algorithm categories.
+	•	Example scripts
+	•	Provide readytorun examples in scripts/:
+	•	train_ddpo.py — train on a simple aesthetic score reward.
+	•	train_dpo.py — finetune with pairwise human data.
+	•	train_alignprop.py — show truncated backprop with CLIP reward.
+	•	async_hero.py — demonstrate asynchronous training with an online feedback loop.
+	•	Tutorial notebooks
+	•	Write Jupyter notebooks to demonstrate training on toy prompts, customizing reward functions, adding a new algorithm, and visualizing training curves.
+
+10. Release and maintenance (OPTIONAL)
+	•	Versioning
+	•	Use semantic versioning (e.g., 0.1.0 for the first release). Tag releases on GitHub and publish to PyPI if desired.
+	•	Contributions
+	•	Provide a CONTRIBUTING.md outlining how to add new methods (create algorithms/newmethod, register in registry.py, update configs, add tests).
+	•	Future upgrades
+	•	Document known limitations (e.g., memory consumption for DRaFT/AlignProp, need for GPU/TPU, limited human feedback support).
+	•	Plan for adding new reward models (e.g., inpainting quality, safety checks) and community contributions (pull requests for novel algorithms).
+

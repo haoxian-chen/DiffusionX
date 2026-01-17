@@ -1,0 +1,64 @@
+Here’s a concise comparison of what’s implemented vs. your two plans, focusing on alignment and where it diverges.
+
+  Overall Alignment
+
+  - Structure: Strong match to the proposed layout. Present and populated: algorithms/, core/, data/, configs/, scripts/, eval/, registry.py, and tests.
+  - TRL-style pattern: Present. Each algorithm exposes a Config dataclass and Trainer with standard lifecycle and injected prompt_fn/reward_fn (algorithms/base.py:1, algorithms/ddpo/trainer.py:1).
+  - OpenRLHF ideas: Present. Async actor–rewarder–learner orchestration (scripts/launch_async.py:197), distributed engine (core/engine.py:1), frozen reference policy (core/reference.py:1).
+  - Diffusion scaffolding: Present. Policy wrapper with LoRA + schedulers, traces, log-probs, DDIM inversion (core/policy.py:1). Unified sampler with trajectory logging and per-step log-prob (core/sampler.py:1). Reward models
+    and pairwise judge base interfaces (core/reward.py:1). Rollout buffers (core/rollout.py:1). KL utilities and schedules (core/kl.py:1). Callbacks (core/callbacks.py:1). Algorithm registry (registry.py:1). CLI for training
+    (scripts/train.py:1). Proxy eval metrics (eval/metrics.py:1).
+
+  What’s Implemented (by plan section)
+
+  - Core modules (policy/sampler/reward/reference/rollout/kl/engine/callbacks): Substantially implemented in line with the plan.
+  - Algorithms:
+      - DDPO, D3PO, SDPO: Implemented (algorithms/ddpo, algorithms/d3po, algorithms/sdpo).
+      - Many named variants implemented as reasonable approximations (e.g., DPok, ReFL, RAFT, DRaFT, AlignProp, Sharpening, PRDP, CoMat, OverOptimization, DRS, DSPO, NPO, INPO, CaPO, DFusion, SmPO, HERO, SEIKO, LargeScale).
+        Most share DPO-style or differentiable-reward scaffolds with method-specific weighting or selection logic.
+  - Async/distributed: Async orchestrator spawns actor(s) and rewarder, with a learner ingesting experiences and updating the policy; includes periodic weight broadcast (scripts/launch_async.py:246). Distributed engine
+    supports DDP/FSDP/DeepSpeed (core/engine.py:1).
+  - Data: Prompt dataset + streaming; pairwise preference dataset and sampling tools (data/prompts.py:1, data/preferences.py:1).
+  - Registry/config: Lazy registries for algorithms, reward models, and samplers; YAML configs provided for key methods (registry.py:215, configs/ddpo.yaml:1).
+  - Packaging/tests: pyproject and setup exist; tests cover policy, registry, reward models, KL core (pyproject.toml:1, tests/test_policy.py:1).
+
+  Where It Differs or Is Lighter Than the Plan
+
+  - Algorithm depth vs. names:
+      - Many advanced methods are approximated as DPO-style variants rather than full, paper-faithful implementations. Examples:
+          - DSPO in code is a smoothed DPO with temperature (algorithms/dspo/trainer.py:1), not “Direct Score Preference Optimization” via score matching as in the plan.
+          - PRDP, CaPO, CoMat, DFusion, SmPO, InPO are implemented as weighting/calibration around per-step log-prob losses rather than the fuller architectures/calibration modules/data augmentation tools proposed.
+  - Reward/judges:
+      - Strong proxies present (statistical, proxy CLIP/aesthetic), plus optional open-clip integration; however, no PairRM/LLaVA-like AI judges or richer human-judge interfaces beyond simple pairwise proxy (core/
+        reward.py:180).
+  - Evaluation:
+      - Proxy metrics included (aesthetic, CLIP) (eval/metrics.py:1). FID/IS and more complete evaluation stack mentioned in the plan are not implemented.
+      - No eval/evaluators.py; metrics runner is in eval/metrics.py and integrated via scripts/train.py.
+  - Config coverage:
+      - YAML configs exist for ddpo/sdpo/d3po (configs/*.yaml). The plan envisions YAMLs per algorithm; most other algorithms rely on shared dataclasses rather than dedicated YAMLs.
+  - Async polish:
+      - Orchestrator is present and functional, but there’s a small bug: rewarder process is started twice (scripts/launch_async.py:254–255).
+  - Sampler registry mismatch:
+      - Registry registers schedulers ["ddim", "euler", "pndm", "dpmsolver", "lms", "heun"] (registry.py:248), but core/sampler.py supports keys {"ddim","ddpm","pndm","euler","euler_a","dpm"} (core/sampler.py:19). Names
+        dpmsolver, lms, and heun aren’t defined in SCHEDULER_TYPES, and dpm vs dpmsolver is a mismatch.
+  - Documentation/examples:
+      - The plan calls for more docs, examples, and notebooks. Current repo has a README and extensive tests but not the broader doc set or tutorials.
+
+  Alignment Summary
+
+  - High on architecture and scaffolding: Strong match to your proposed structure and interfaces. Most core components are present and coherent.
+  - Medium on breadth: Nearly all algorithms listed in the plan exist as named trainers, enabling experiments under a unified API.
+  - Medium-to-low on algorithmic fidelity: Many methods are implemented as pragmatic DPO-style or differentiable-reward variants rather than full, paper-accurate techniques (especially DSPO, CaPO, PRDP, CoMat, DFusion, SmPO).
+  - Medium on tooling: Async orchestration, distributed engine, callbacks, registry system, and tests align well; evaluation is lighter than the plan.
+
+  Notable Mismatches/Bugs
+
+  - Sampler registry vs actual samplers: registry uses names not supported by Sampler (dpmsolver vs dpm, missing lms/heun) (registry.py:248; core/sampler.py:19).
+  - Double rewarder.start() call (scripts/launch_async.py:254–255).
+
+  If helpful, I can:
+
+  - Fix the sampler name mismatches and the double start in the async launcher.
+  - Add missing YAML configs for more algorithms.
+  - Sketch a path to upgrade DSPO/PRDP/CaPO toward their paper-specific formulations.
+  - Expand eval metrics (FID/IS) and wire them into callbacks.

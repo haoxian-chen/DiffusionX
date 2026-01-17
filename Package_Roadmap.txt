@@ -1,0 +1,250 @@
+DiffusionX
+
+
+Below is an implementation roadmap for building a unified diffusionRLHF package that incorporates all of the algorithms you mentioned. The plan borrows structural ideas from TRL (HuggingFace’s Trainer/Config pattern) and OpenRLHF (actor/reward/learner separation and async pipelines) but does not depend on those libraries. It outlines a modular architecture, shows how each algorithm can plug in, and points to details from papers for guidance.
+
+1. Highlevel architecture
+1.1 Package layout
+
+rlhf_diffusion/
+├── algorithms/                  # One submodule per method
+│   ├── base.py                 # BaseConfig and BaseTrainer definitions
+│   ├── ddpo/
+│   ├── d3po/
+│   ├── dpok/
+│   ├── hero/
+│   ├── seiko/
+│   ├── largescale/
+│   ├── refl/
+│   ├── raft/
+│   ├── draft/
+│   ├── alignprop/
+│   ├── sharpening/
+│   ├── sdpo/
+│   ├── prdp/
+│   ├── comat/
+│   ├── overoptimization/
+│   ├── drs/
+│   ├── dspo/
+│   ├── npo/
+│   ├── inpo/
+│   ├── capo/
+│   ├── dfusion/
+│   └── smpo/
+├── core/
+│   ├── policy.py               # Wraps StableDiffusion/SDXL + LoRA adapters
+│   ├── sampler.py              # PNDM/DDIM/Euler schedulers with logging
+│   ├── reward.py               # Interfaces for scalar reward models & pairwise judges
+│   ├── reference.py            # Frozen reference policy wrapper
+│   ├── rollout.py              # Collects samples (sync/async) and trajectories
+│   ├── kl.py                   # KL controllers (per-step/per-path)
+│   ├── engine.py               # Distributed training engine (DDP/DeepSpeed agnostic)
+│   └── callbacks.py            # Hooks for logging, checkpointing, evaluation
+├── data/
+│   ├── prompts.py              # PromptDataset and streaming loaders
+│   └── preferences.py          # Pairwise datasets, preference samplers
+├── configs/                    # YAML or dataclass configs for each algorithm
+│   ├── ddpo.yaml
+│   ├── seiko.yaml
+│   ├── sdpo.yaml
+│   └── ...
+├── registry.py                 # Registers algorithms, samplers, reward models
+├── scripts/
+│   ├── train.py                # CLI: python train.py --algo ddpo --config ...
+│   └── launch_async.py         # Spawns Actor/Reward/Learner processes (optional)
+└── tests/
+
+
+1.2 Borrowing from TRL
+	•	Trainer / Config pattern: Each algorithm exposes a Config dataclass (with hyperparameters) and a Trainer class implementing a standard lifecycle (train(), train_step(), and evaluate()). This mirrors TRL’s pattern where each algorithm (DDPO, AlignProp, PPO) has its own config and trainergithub.com.
+	•	Injected prompt & reward functions: Trainers accept usersupplied prompt_fn() and reward_fn() callables so you can swap datasets and reward models without touching algorithm codegithub.com.
+	•	Callbacks and hooks: Implement callback hooks (on_step_begin, on_step_end, on_sample, on_reward, on_update, on_eval, on_checkpoint) similar to TRL’s logging hooks; this lets you plug in image logging, wandb, etc., without modifying trainers.
+	•	Modular config files: Provide YAML configs that map directly to Config dataclasses (like TRL) so experiments can be reproduced and hyperparameters tweaked easily.
+1.3 Borrowing from OpenRLHF
+	•	Process roles: Define Actor (generates samples from the policy), Rewarder (scores images), Learner (updates the policy), and optional Reference (frozen model for KL) as separate processes/threads. This separation allows synchronous or asynchronous operation and distributes load across GPUs or CPUs, following the architecture described by OpenRLHF’s “actor/critic/reward server” design.
+	•	Asynchronous pipeline: Provide a launch_async.py script that spins up multiple actors and a centralized learner; actors push sampled trajectories into a queue, rewarders attach scores, and the learner consumes batches for updates. This pattern supports online humanintheloop RLHF without blocking training.
+	•	Backend agnosticism: Abstract the distributed execution (DDP, FSDP, DeepSpeed) in core/engine.py, similar to OpenRLHF’s ability to run across heterogeneous compute resources.
+
+2. Base classes and interfaces
+2.1 Base config & trainer
+# algorithms/base.py
+from dataclasses import dataclass
+from typing import Callable, List, Any
+
+@dataclass
+class BaseConfig:
+    exp_name: str = "run"
+    seed: int = 0
+    total_steps: int = 10_000
+    batch_size: int = 1
+    lr: float = 1e-5
+    kl_coeff: float = 0.01
+    save_every: int = 1_000
+    eval_every: int = 1_000
+
+class BaseTrainer:
+    def __init__(self,
+                 config: BaseConfig,
+                 policy,                 # core.policy.Policy
+                 reference_policy,       # core.reference.ReferencePolicy or None
+                 prompt_fn: Callable[[int], List[str]],
+                 reward_fn: Callable[[List[Any], List[str]], List[float]],
+                 callbacks: List[Any] = None):
+        ...
+
+    def train(self):
+        for step in range(self.cfg.total_steps):
+            self.train_step(step)
+
+    def train_step(self, step: int):
+        raise NotImplementedError
+
+	•	Policy wraps the diffusion model and scheduler, optionally with LoRA adapters.
+	•	Reference policy remains static for KL divergence (used by DPO/DDPO variants).
+	•	prompt_fn yields a batch of prompts; reward_fn returns scalar scores (for policygradient and ranking methods) or is replaced by a pairwise judge.
+	•	Callbacks receive events for logging and evaluation.
+2.2 Reward and judge interfaces
+# core/reward.py
+class RewardModel:
+    def __call__(self, images, prompts) -> List[float]:
+        """Return scalar reward per image."""
+
+class PairwiseJudge:
+    def compare(self, images_a, images_b, prompts) -> List[int]:
+        """Return 1 for preferred, 0 otherwise."""
+
+2.3 Sampler and policy
+Implement wrappers over diffusion schedulers (Euler, DDIM, DDPM, etc.) that can log denoising trajectories and compute log probabilities when needed (DDPO, D3PO). Use LoRA adapters for efficient finetuning.
+
+3. Algorithmspecific implementations
+Below is a summary of how each algorithm can be implemented within this structure, categorized by methodology. For each, you implement a subclass of BaseTrainer (and optionally of BaseConfig) that overrides train_step() and other utilities. The abstract lines in the papers are cited for reference.
+3.1 Policygradient / RL methods
+	•	DDPO (Denoising Diffusion Policy Optimization)arxiv.org – Use REINFORCE to maximize rewards with a KL term:
+class DDPOConfig(BaseConfig):
+    kl_target: float = 0.1
+    clip_range: float = 0.2
+
+class DDPOTrainer(BaseTrainer):
+    def train_step(self, step):
+        prompts = self.prompt_fn(self.cfg.batch_size)
+        images, traces = self.policy.generate(prompts, ...)
+        rewards = self.reward_fn(images, prompts)
+        advantage = (rewards - baseline).detach()
+        loss = -(advantage * self.policy.log_prob(traces) 
+                 - self.cfg.kl_coeff * kl_div(self.policy, self.reference_policy))
+        loss.backward(); optimizer.step()
+
+
+	•	Use a running baseline for variance reduction. The reference model is the initial policy.
+	•	DPOK (KLRegularized DPO) – Similar to DDPO but uses a direct preference objective with KL regularization; integrate a pairwise judge instead of a reward model.
+	•	HERO (HumanFeedback Efficient RL)hero-dm.github.io – Introduce a representation network that learns from feedback and an exploration mechanism guided by similarity to the best image. Implementation uses two forward passes: one to learn latent representations from labeled pairs (contrastive loss) and another for RL with the learned reward. Provide separate modules in algorithms/hero for representation learner and a sampling policy that gradually shifts distribution.
+	•	SEIKO variants (Greedy, UCB, Bootstrap, TS)raw.githubusercontent.com – Implement online RL with an uncertainty model:
+	•	Maintain estimates of reward means and variances for each prompt.
+	•	Use UCB or Thompson Sampling to select prompts for sampling.
+	•	Update the policy via a small number of RL steps (like DDPO) after each feedback batch.
+	•	Largescale RLarxiv.org – Scale DDPO to millions of prompts:
+	•	Normalise rewards per batch (not per prompt) to reduce variance.
+	•	Use importance sampling to reuse trajectories across multiple tasks (aesthetics, caption matching, fairness).
+	•	Clip updates to avoid large changes. Use distributed data loaders and asynchronous actors to sustain throughput.
+	•	Confronting Reward OverOptimization (TDPOR)arxiv.org – Add logic to reset “active neurons” in the critic network and incorporate a temporal inductive bias:
+	•	Compute critic activations at each denoising step, reset highactivation neurons to zero to reduce overoptimization.
+	•	Integrate this with a policygradient update (DDPO or DPOK) and log the change to the KL term.
+3.2 Pairwise preference (DPOstyle) methods
+	•	DiffusionDPO – Already integrated as a core method; use the DPO objective on denoising trajectories by comparing logprobabilities along the path. Implementation is similar to D3PO but uses a reference policy and temperature hyperparameters.
+	•	D3PO (Direct Preference for Denoising Diffusion Policy Optimization)arxiv.org – Remove reward model; sample two candidate trajectories per prompt, compare them with a pairwise judge (human labels or AI judge), and apply the DPO loss:
+def train_step(...):
+    img_a, trace_a = policy.generate(prompts)
+    img_b, trace_b = policy.generate(prompts)
+    labels = judge.compare(img_a, img_b, prompts)
+    loss = -torch.mean(labels * (log_prob(trace_a) - log_prob(trace_b)) 
+                       - (1-labels) * (log_prob(trace_b) - log_prob(trace_a)))
+
+
+
+	•	DSPO (Direct Score Preference Optimization)openreview.net – Align the finetuning objective with the pretraining scorematching objective:
+	•	Train the diffusion model to match the score function of the humanpreferred image distribution.
+	•	Use score matching rather than loglikelihood in the DPO objective; derive gradients as difference of score predictions.
+	•	Implementation will override compute_loss() accordingly.
+	•	PRDP (Proximal Reward Difference Prediction) – Predict the reward difference of pairs from their denoising trajectories and penalize large updates (proximal term). Implementation splits into two networks: one to estimate reward differences and another to update the policy via an MSE loss against predicted differences, plus an L2 penalty on weight changes.
+	•	CaPO (Calibrated MultiPreference Optimization)arxiv.org – For multireward settings, calibrate multiple reward models by computing winrates on pretrained samples; select pairs using Pareto frontier of multiple rewards; apply regression loss on calibrated reward difference. Implementation includes:
+	•	A calibration module that precomputes expected winrates for each reward model.
+	•	A pair selector that chooses pairs from Pareto frontiers.
+	•	A regression loss between predicted and calibrated reward differences.
+	•	DFusionopenreview.net – A datageneration module rather than a new loss: produce DPOtrainable, visually consistent pairs by maskguided selfattention fusion; keep denoising trajectories intact. Implementation sits in data/augmentation.py and modifies how pairwise datasets are sampled for DPO or D3PO training.
+	•	Smoothed Preference Optimization (SmPO)openreview.net – Replace binary preferences with a continuous distribution by averaging reward model outputs; use inversion to estimate trajectorylevel preferences; derive a smoothed DPO loss with an upper bound estimate. Implementation includes:
+	•	A function to produce smoothed preference labels (probability that A is better than B).
+	•	A modified DPO loss using continuous labels.
+	•	An optional step to invert the diffusion process (DDIM inversion) to align latent steps.
+3.3 Ranking / rewardweighting finetuning
+	•	ReFL (Reward FineTuning)raw.githubusercontent.com – Reweight diffusion training loss by reward model scores:
+loss = (rewards * recon_loss).mean()
+
+	•	Provide a ReFLTrainer class that multiplies the supervised reconstruction loss by a normalized reward per sample.
+	•	RAFT (Reward rAnked FineTuning)raw.githubusercontent.com – Generate multiple candidates per prompt, rank them via reward model, and finetune on the highestranked samples. Implementation includes:
+	•	A k parameter for number of candidates.
+	•	A ranking step to select top m.
+	•	A finetuning step on these top samples.
+3.4 Differentiable reward backpropagation
+	•	DRaFT (Directly FineTuning on Differentiable Rewards) – Backpropagate reward gradients through the denoising sampler; optionally use variance reduction (DRaFT/DRaFTLV).
+images, trace = policy.generate(prompts, num_steps=k, requires_grad=True)
+reward = differentiable_reward(images, prompts).sum()
+loss = -reward  # maximize reward
+loss.backward(); optimizer.step()
+
+
+	•	Provide a k hyperparameter for how many steps to backprop through.
+	•	AlignProp / Reward Backpropagationraw.githubusercontent.com – Same as above but uses truncated backprop through denoising; update only LoRA weights; manage memory via gradient checkpointing and slicing. A dedicated config (AlignPropConfig) can control the number of truncated steps and the gradient checkpoint schedule.
+	•	DiffusionSharpeningraw.githubusercontent.com – Optimize the entire denoising trajectory to push it toward highreward regions; amortize optimization into training. Implementation will store intermediate steps and update the model to follow the reward gradient along the entire trajectory (summing or integrating the rewards over steps).
+	•	Deep Reward Supervisions (DRTune)arxiv.org – Apply reward supervision at multiple steps: backpropagate through early steps for lowlevel rewards; stop gradients for the input noise; use a “deep supervision” loss that sums reward losses across timesteps. Implementation needs to modify the sampling loop to attach reward losses at several intermediate steps.
+3.5 Novel or hybrid methods
+	•	HEROhero-dm.github.io – Combines representation learning and RL; implement a twostage training:
+	•	Stage 1: learn a representation network from labeled preference pairs.
+	•	Stage 2: use this representation as a reward signal in an RL loop (DDPO/DPO) with feedbackguided sampling.
+	•	SEIKOraw.githubusercontent.com – See policygradient methods; add an “exploration bandit” component to BaseTrainer to select prompts adaptively.
+	•	SDPO (Stepwise Diffusion Policy Optimization)github.com – Learn dense reward differences across denoising steps; implement a network to predict stepwise rewards; compute policy gradients on each step’s reward difference; accumulate across steps.
+	•	CoMat (Concept Matching) – Align latent concepts between generated images and prompts by matching embeddings from a concept extractor (e.g., image captioning model). Implement an additional loss that measures cosine similarity between concept embeddings of images and text.
+	•	PRDP – See pairwise methods; implement reward difference prediction modules.
+	•	NPO (Negative Preference Optimization)openreview.net – Train the model on negative or undesirable outputs (e.g., unconditional guidance); modify existing preference optimization by flipping pairs; integrate with any DPO/DDPO trainer via a flag that instructs the pairwise sampler to swap labels for unconditional images.
+	•	InPO (Inversion Preference Optimization)arxiv.org – Use DDIM inversion to treat the diffusion model as a singlestep generator; assign implicit rewards to latent variables via a reparameterization trick; finetune only latents strongly correlated with preferences. Implementation should invert the DDIM sampler to get latents and backprop through them.
+	•	DFusionopenreview.net – See data methods; produce visually consistent but differently aligned image pairs via maskguided selfattention fusion; feed them into any DPOlike trainer.
+	•	SmPO (Smoothed Preference Optimization)openreview.net – See pairwise methods; replace binary labels with smoothed distribution and invert trajectories; implement in a subclass of DPO.
+	•	Deep Reward Supervisions (DRTune)arxiv.org – See differentiable rewards; implement multiple reward heads at different denoising steps.
+	•	Calibrated MultiPreference Optimization (CaPO)arxiv.org – See pairwise methods; calibrate multiple reward models; implement a calibration and pair selection module.
+	•	Confronting Reward OverOptimization (TDPOR)arxiv.org – See policygradient methods; reset critic neurons to mitigate primacy bias; integrate with RL trainer.
+
+4. Config and registry system
+	•	Configuration: Provide a YAML file for each algorithm specifying hyperparameters (learning rate, KL coefficients, number of samples per prompt, etc.) and component types (sampler, reward model, judge, exploration bandit). A simple loader reads the YAML into the appropriate Config dataclass.
+	•	Registry: Implement registry.py to map algorithm names (strings) to their trainer classes and config classes. Example:
+ALGO_REGISTRY = {}
+def register_algo(name):
+    def wrapper(cls):
+        ALGO_REGISTRY[name] = cls
+        return cls
+    return wrapper
+
+# algorithms/ddpo/trainer.py
+@register_algo("ddpo")
+class DDPOTrainer(BaseTrainer):
+    ConfigClass = DDPOConfig
+...
+
+	•	This pattern matches TRL’s plugin system (registering trainers and reward functions) and allows dynamic instantiation via CLI: python train.py --algo ddpo --config configs/ddpo.yaml.
+
+
+5. Asynchronous and distributed training
+	•	Provide a launch_async.py script that reads a config file and spins up multiple Actor processes (one per GPU), a single Rewarder (or more for heavy reward models), and a Learner. Use Python’s multiprocessing with queues or a light message bus (e.g., ray or torch.distributed.rpc) to transfer trajectories and rewards.
+	•	Integrate with accelerate, torch.distributed, or DeepSpeed via core/engine.py. Keep this optional so users can run synchronous singleGPU experiments without extra dependencies.
+	•	Borrow the idea of “warmstarting” actors with the latest policy weights from OpenRLHF; implement a periodic broadcast of policy parameters from the learner to all actors.
+
+6. Evaluation and logging
+	•	Provide an eval/metrics.py with common metrics: CLIP score, Aesthetic score, HPSv2, PickScore, FID/IS, and winrate vs. baseline.
+	•	Implement evaluation loops that periodically sample images from the current policy on a heldout prompt set and compute metrics.
+	•	Use callbacks to log evaluation results and save checkpoints. Provide images and scores to W&B, TensorBoard, or a custom HTML report.
+
+7. Summary of strengths borrowed
+	•	From TRL: unify algorithm interfaces, decouple reward/prompt functions, use dataclass configs, implement callbacks, and provide readymade scripts for each trainer.
+	•	From OpenRLHF: separate roles (actor/reward/learner/reference), allow asynchronous training, and design the package so that the underlying framework (DDP/DeepSpeed/Ray) can be swapped without modifying algorithm code.
+	•	From diffusion literature: categorize methods into policygradient, pairwise preference, differentiable reward, ranking, data augmentation, and multipreference, and implement each as a subclass of a common base.
+By following this plan, you will create a comprehensive, extensible, and scalable RLHF package that supports classic algorithms (DDPO, D3PO, ReFL, RAFT, DRaFT, AlignProp) as well as emerging research (SDPO, PRDP, DSPO, NPO, InPO, CaPO, DFusion, SmPO, DRS, etc.). Researchers and practitioners can then mix and match reward models, prompts, and exploration strategies, easily reproduce experiments, and scale training from a single GPU to distributed clusters—all while maintaining a consistent API surface.
+
+

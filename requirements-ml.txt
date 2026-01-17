@@ -1,0 +1,16 @@
+# ML Framework dependencies - required for training and inference
+# Install these for actual diffusion model RLHF training
+
+# Core ML frameworks
+torch>=2.0.0
+torchvision>=0.15.0
+diffusers>=0.21.0
+transformers>=4.30.0
+accelerate>=0.21.0
+safetensors>=0.3.1
+
+# PEFT and LoRA support
+peft>=0.4.0
+
+# Optional but recommended for efficiency
+xformers>=0.0.20

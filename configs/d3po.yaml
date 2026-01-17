@@ -1,0 +1,57 @@
+# D3PO Configuration
+exp_name: d3po_run
+seed: 42
+total_steps: 10000
+batch_size: 4
+lr: 1e-5
+save_every: 1000
+eval_every: 1000
+
+# D3PO specific
+beta: 0.1
+use_reference: true
+label_smoothing: 0.0
+num_samples_per_prompt: 2
+buffer_size: 5000
+min_buffer_size: 100
+
+# Model
+model_id: runwayml/stable-diffusion-v1-5
+enable_lora: true
+lora_rank: 4
+lora_alpha: 1.0
+scheduler_type: ddim
+
+# Sampling
+num_inference_steps: 50
+guidance_scale: 7.5
+height: 512
+width: 512
+
+# Reward (for synthetic preferences)
+reward_model: aesthetic
+
+# Training
+device: cuda
+mixed_precision: no
+gradient_accumulation_steps: 1
+max_grad_norm: 1.0
+
+# Logging
+log_to_console: true
+log_interval: 100
+use_wandb: false
+wandb_project: diffusionx-d3po
+use_tensorboard: false
+save_images: true
+sample_every: 500
+
+# Checkpointing
+checkpoint_dir: ./checkpoints/d3po
+keep_last_n: 5
+
+# Early stopping
+early_stopping: false
+early_stop_metric: accuracy
+early_stop_patience: 10
+early_stop_mode: max
